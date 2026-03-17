@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Playable — Intonation Practice</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <header>
+    <h1>Playable</h1>
+    <div class="toolbar-group">
+      <button id="load-btn">Load Score</button>
+      <input type="file" id="file-input" accept=".musicxml,.xml,.mxl,.mid,.midi">
+      <select id="part-select" disabled>
+        <option>Part</option>
+      </select>
+      <select id="mode-select">
+        <option value="simultaneous">Simultaneous</option>
+        <option value="ping">Ping</option>
+        <option value="drone">Drone</option>
+      </select>
+    </div>
+  </header>
+
+  <div id="score-container">
+    <p>Load a MusicXML or MIDI file to see the score, or just start for free play.</p>
+  </div>
+  <div id="midi-note-list"></div>
+
+  <div class="pitch-hud">
+    <div class="note-display">
+      <div class="note-box detected">
+        <label>Detected</label>
+        <div class="note-name" id="detected-note">-</div>
+        <div class="note-freq" id="detected-freq"></div>
+      </div>
+      <div class="note-box target">
+        <label>Target</label>
+        <div class="note-name" id="target-note">-</div>
+      </div>
+    </div>
+
+    <div class="cents-meter" id="cents-meter">
+      <div class="cents-track">
+        <div class="cents-center"></div>
+        <div class="cents-indicator" id="cents-indicator"></div>
+      </div>
+    </div>
+    <div class="cents-labels">
+      <span>-50¢</span>
+      <span>0</span>
+      <span>+50¢</span>
+    </div>
+    <div class="cents-value" id="cents-value"></div>
+
+    <div class="confidence">
+      <span>Confidence</span>
+      <div class="confidence-track">
+        <div class="confidence-bar" id="confidence-bar"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="navigation">
+    <button id="prev-measure" title="Previous measure">⏮ Measure</button>
+    <button id="prev-note" title="Previous note">◀ Note</button>
+    <span class="measure-info" id="measure-info">Load a score to begin</span>
+    <button id="next-note" title="Next note">Note ▶</button>
+    <button id="next-measure" title="Next measure">Measure ⏭</button>
+  </div>
+
+  <div class="controls">
+    <button id="start-btn">Start</button>
+  </div>
+
+  <div class="keyboard-hints">
+    <kbd>Space</kbd> Start/Stop &nbsp;
+    <kbd>←</kbd> Prev note &nbsp;
+    <kbd>→</kbd> Next note
+  </div>
+
+  <!-- CDN dependencies -->
+  <script src="https://cdn.jsdelivr.net/npm/opensheetmusicdisplay@1.9.7/build/opensheetmusicdisplay.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tonejs/midi@2.0.28/build/Midi.js"></script>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
