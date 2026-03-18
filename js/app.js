@@ -167,7 +167,7 @@ function advanceNote(delta) {
       const note = state.activeNotes[newIdx];
       if (state.mode === 'drone') {
         state.referenceTone.startDrone(note.frequency);
-      } else if (state.mode === 'simultaneous' && state.referenceTone.activeOsc) {
+      } else if (state.mode === 'simultaneous' && state.referenceTone.activeOscs.length) {
         state.referenceTone.setTargetNote(note.frequency);
       }
     }
@@ -309,7 +309,7 @@ function mainLoop() {
       const targetCents = centsDifference(frequency, targetNote.frequency);
 
       if (state.mode === 'simultaneous') {
-        if (!state.referenceTone.activeOsc) {
+        if (!state.referenceTone.activeOscs.length) {
           state.referenceTone.setTargetNote(targetNote.frequency);
           state.referenceTone.startSimultaneous();
         }
@@ -335,12 +335,8 @@ function mainLoop() {
       // Free play mode — no score loaded
       if (state.mode === 'simultaneous') {
         state.referenceTone.setTargetNote(nearestFreq);
-        if (!state.referenceTone.activeOsc) {
+        if (!state.referenceTone.activeOscs.length) {
           state.referenceTone.startSimultaneous();
-        } else {
-          state.referenceTone.activeOsc.frequency.setValueAtTime(
-            nearestFreq, state.audioContext.currentTime
-          );
         }
       } else if (state.mode === 'ping') {
         state.referenceTone.triggerPing(nearestFreq);
@@ -355,9 +351,8 @@ function mainLoop() {
   } else {
     // No pitch detected
     els.confidenceBar.style.width = '0%';
-    if (state.mode === 'simultaneous' && state.referenceTone && state.referenceTone.activeOsc) {
-      // Keep the simultaneous tone going briefly so it doesn't stutter
-    }
+    // No pitch detected — simultaneous tone keeps playing until silence
+
   }
 
   requestAnimationFrame(mainLoop);

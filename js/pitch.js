@@ -8,6 +8,7 @@ export class PitchDetector {
     this.buffer = new Float32Array(this.analyser.fftSize);
     this.stream = null;
     this.source = null;
+    this._history = []; // frequency history for median smoothing
   }
 
   async start() {
@@ -20,6 +21,7 @@ export class PitchDetector {
     });
     this.source = this.audioContext.createMediaStreamSource(this.stream);
     this.source.connect(this.analyser);
+    this._history = [];
   }
 
   stop() {
@@ -31,21 +33,35 @@ export class PitchDetector {
       this.stream.getTracks().forEach((t) => t.stop());
       this.stream = null;
     }
+    this._history = [];
   }
 
   detect() {
     this.analyser.getFloatTimeDomainData(this.buffer);
 
-    // Check if there's enough signal
     let rms = 0;
     for (let i = 0; i < this.buffer.length; i++) {
       rms += this.buffer[i] * this.buffer[i];
     }
     rms = Math.sqrt(rms / this.buffer.length);
-    if (rms < 0.01) return null; // too quiet
+    if (rms < 0.01) {
+      this._history = [];
+      return null;
+    }
 
     const result = this._yin(this.buffer, this.audioContext.sampleRate);
-    return result;
+    if (!result) {
+      this._history = [];
+      return null;
+    }
+
+    // Median of last 3 detections suppresses single-frame harmonic jumps
+    this._history.push(result.frequency);
+    if (this._history.length > 3) this._history.shift();
+    const sorted = [...this._history].sort((a, b) => a - b);
+    const smoothedFreq = sorted[Math.floor(sorted.length / 2)];
+
+    return { frequency: smoothedFreq, confidence: result.confidence };
   }
 
   _yin(buffer, sampleRate) {
@@ -72,11 +88,10 @@ export class PitchDetector {
       cmndf[tau] = diff[tau] / (runningSum / tau);
     }
 
-    // Step 3: Absolute threshold - find first tau below threshold
+    // Step 3: Absolute threshold — first tau below threshold
     let tauEstimate = -1;
     for (let tau = 2; tau < halfLen; tau++) {
       if (cmndf[tau] < threshold) {
-        // Find the local minimum after this point
         while (tau + 1 < halfLen && cmndf[tau + 1] < cmndf[tau]) {
           tau++;
         }
@@ -94,7 +109,7 @@ export class PitchDetector {
       const s1 = cmndf[tauEstimate];
       const s2 = cmndf[tauEstimate + 1];
       const shift = (s2 - s0) / (2 * (2 * s1 - s2 - s0));
-      if (isFinite(shift)) {
+      if (isFinite(shift) && Math.abs(shift) < 1) {
         betterTau = tauEstimate + shift;
       }
     }
@@ -102,8 +117,8 @@ export class PitchDetector {
     const frequency = sampleRate / betterTau;
     const confidence = 1 - cmndf[tauEstimate];
 
-    // Sanity check: string instruments range roughly 55Hz - 4200Hz
-    if (frequency < 50 || frequency > 4500) return null;
+    // String instruments: C2 (65Hz) to ~C6 (1047Hz)
+    if (frequency < 60 || frequency > 1100) return null;
 
     return { frequency, confidence };
   }
