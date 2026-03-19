@@ -71,7 +71,8 @@ function midiToName(m) { return NOTE_NAMES[m % 12] + Math.floor(m / 12 - 1); }
 function centsDiff(f, ref) { return 1200 * Math.log2(f / ref); }
 
 // Read raw PCM
-const raw = readFileSync('/Users/lsang/projects/playable/test-scale.raw');
+const inputFile = process.argv[2] || 'haydn-slow50.raw';
+const raw = readFileSync(inputFile);
 const data = new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength / 4);
 
 console.log(`Audio: ${(data.length / SAMPLE_RATE).toFixed(1)}s  chunks:${CHUNK_SIZE}  hop:${HOP_MS}ms\n`);
