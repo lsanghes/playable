@@ -8,7 +8,10 @@ export class PitchDetector {
     this.buffer = new Float32Array(this.analyser.fftSize);
     this.stream = null;
     this.source = null;
-    this._history = []; // frequency history for median smoothing
+    this._history = [];     // frequency history for median smoothing
+    this._midiHistory = []; // MIDI note history for octave correction
+    this._prevFreq = null;  // last accepted frequency
+    this._missCount = 0;    // consecutive missed frames
   }
 
   async start() {
@@ -22,6 +25,9 @@ export class PitchDetector {
     this.source = this.audioContext.createMediaStreamSource(this.stream);
     this.source.connect(this.analyser);
     this._history = [];
+    this._midiHistory = [];
+    this._prevFreq = null;
+    this._missCount = 0;
   }
 
   stop() {
@@ -34,6 +40,9 @@ export class PitchDetector {
       this.stream = null;
     }
     this._history = [];
+    this._midiHistory = [];
+    this._prevFreq = null;
+    this._missCount = 0;
   }
 
   detect() {
@@ -44,29 +53,80 @@ export class PitchDetector {
       rms += this.buffer[i] * this.buffer[i];
     }
     rms = Math.sqrt(rms / this.buffer.length);
-    if (rms < 0.01) {
-      this._history = [];
+    if (rms < 0.002) {
+      this._missCount++;
+      if (this._missCount > 5) {
+        this._history = [];
+        this._midiHistory = [];
+        this._prevFreq = null;
+      }
       return null;
     }
 
     const result = this._yin(this.buffer, this.audioContext.sampleRate);
     if (!result) {
-      this._history = [];
+      this._missCount++;
+      if (this._missCount > 5) {
+        this._history = [];
+        this._midiHistory = [];
+        this._prevFreq = null;
+      }
       return null;
     }
 
+    this._missCount = 0;
+
+    // Octave correction before smoothing
+    let freq = this._octaveCorrected(result.frequency);
+
     // Median of last 3 detections suppresses single-frame harmonic jumps
-    this._history.push(result.frequency);
-    if (this._history.length > 3) this._history.shift();
+    this._history.push(freq);
+    if (this._history.length > 6) this._history.shift();
     const sorted = [...this._history].sort((a, b) => a - b);
     const smoothedFreq = sorted[Math.floor(sorted.length / 2)];
+
+    // Update MIDI history for future octave corrections
+    const midi = Math.round(12 * Math.log2(smoothedFreq / 440) + 69);
+    this._midiHistory.push(midi);
+    if (this._midiHistory.length > 7) this._midiHistory.shift();
+
+    this._prevFreq = smoothedFreq;
 
     return { frequency: smoothedFreq, confidence: result.confidence };
   }
 
+  _octaveCorrected(freq) {
+    if (!this._prevFreq || this._midiHistory.length < 3) return freq;
+
+    const midiDet = 12 * Math.log2(freq / 440) + 69;
+    const midiPrev = 12 * Math.log2(this._prevFreq / 440) + 69;
+
+    // If within one octave of the previous, accept as-is
+    if (Math.abs(midiDet - midiPrev) < 11) return freq;
+
+    // Try octave shifts — pick the one closest to recent history median
+    const histSorted = [...this._midiHistory].sort((a, b) => a - b);
+    const histMedian = histSorted[Math.floor(histSorted.length / 2)];
+
+    let best = freq;
+    let bestDist = Math.abs(midiDet - histMedian);
+
+    for (const shift of [-1, 1, -2, 2]) {
+      const candidate = freq * Math.pow(2, shift);
+      if (candidate < 60 || candidate > 1100) continue;
+      const midiCand = 12 * Math.log2(candidate / 440) + 69;
+      const dist = Math.abs(midiCand - histMedian);
+      if (dist < bestDist && Math.abs(midiCand - midiPrev) < 11) {
+        best = candidate;
+        bestDist = dist;
+      }
+    }
+    return best;
+  }
+
   _yin(buffer, sampleRate) {
     const halfLen = Math.floor(buffer.length / 2);
-    const threshold = 0.15;
+    const threshold = 0.27;
 
     // Step 1: Difference function
     const diff = new Float32Array(halfLen);

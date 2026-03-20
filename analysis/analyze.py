@@ -181,9 +181,9 @@ def main():
     parser.add_argument("--duration", type=float, default=None)
     parser.add_argument("--hop", type=float, default=0.02,   help="Hop size in seconds (default: 0.02)")
     parser.add_argument("--window", type=int, default=4096,  help="Window size in samples (default: 4096)")
-    parser.add_argument("--confidence", type=float, default=0.80, help="Min confidence (default: 0.80)")
-    parser.add_argument("--rms", type=float, default=0.005,  help="RMS gate (default: 0.005)")
-    parser.add_argument("--yin-threshold", type=float, default=0.18, help="YIN CMNDF threshold (default: 0.18)")
+    parser.add_argument("--confidence", type=float, default=0.66, help="Min confidence (default: 0.66)")
+    parser.add_argument("--rms", type=float, default=0.002,  help="RMS gate (default: 0.002)")
+    parser.add_argument("--yin-threshold", type=float, default=0.27, help="YIN CMNDF threshold (default: 0.27)")
     parser.add_argument("--no-gap-fill", action="store_true")
     args = parser.parse_args()
 

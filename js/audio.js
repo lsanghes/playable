@@ -1,46 +1,29 @@
-// Reference tone engine — three modes of playback
+// Reference tone engine — cello sample playback via soundfont-player
 
-// Harmonic partials approximating a bowed string timbre
-const PARTIALS = [
-  { ratio: 1, gain: 0.50 },
-  { ratio: 2, gain: 0.28 },
-  { ratio: 3, gain: 0.14 },
-  { ratio: 4, gain: 0.08 },
-  { ratio: 5, gain: 0.04 },
-  { ratio: 6, gain: 0.02 },
-];
+import { nearestNoteNumber } from './notemath.js';
 
 export class ReferenceToneEngine {
   constructor(audioContext) {
     this.ctx = audioContext;
     this.mode = 'simultaneous';
     this.targetFreq = null;
-    this.activeOscs = [];
-    this.activeGain = null;
+    this.activeNode = null;
+    this.activeOscs = []; // app.js checks .length to know if playing
     this.lastPingNote = null;
     this.lastPingTime = 0;
+    this.player = null;
+    this._loading = null;
   }
 
-  // Build a string-like voice: harmonics + low-pass filter -> masterGain
-  _buildVoice(freq, masterGain) {
-    const filter = this.ctx.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.frequency.value = 3200;
-    filter.Q.value = 0.8;
-    filter.connect(masterGain);
-
-    const oscs = PARTIALS.map(({ ratio, gain }) => {
-      const osc = this.ctx.createOscillator();
-      const g = this.ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.value = freq * ratio;
-      g.gain.value = gain;
-      osc.connect(g);
-      g.connect(filter);
-      return osc;
+  /** Load the cello instrument samples from CDN. Call once before playing. */
+  async init() {
+    if (this._loading) return this._loading;
+    this._loading = Soundfont.instrument(this.ctx, 'cello', {
+      soundfont: 'MusyngKite',
+    }).then(player => {
+      this.player = player;
     });
-
-    return oscs;
+    return this._loading;
   }
 
   setMode(mode) {
@@ -49,34 +32,32 @@ export class ReferenceToneEngine {
   }
 
   setTargetNote(frequency) {
+    const prevFreq = this.targetFreq;
     this.targetFreq = frequency;
     if (this.mode === 'simultaneous' && this.activeOscs.length) {
-      const t = this.ctx.currentTime;
-      this.activeOscs.forEach((osc, i) => {
-        osc.frequency.setValueAtTime(frequency * PARTIALS[i].ratio, t);
-      });
+      // Only restart if the MIDI note actually changed
+      const prevMidi = prevFreq ? nearestNoteNumber(prevFreq) : null;
+      const newMidi = nearestNoteNumber(frequency);
+      if (prevMidi !== newMidi) {
+        this.stopAll();
+        this._playNote(frequency, 0.5, true);
+      }
     }
   }
 
   startSimultaneous() {
-    if (!this.targetFreq) return;
+    if (!this.targetFreq || !this.player) return;
     this.stopAll();
-    const masterGain = this.ctx.createGain();
-    masterGain.gain.setValueAtTime(0.15, this.ctx.currentTime);
-    masterGain.connect(this.ctx.destination);
-    const oscs = this._buildVoice(this.targetFreq, masterGain);
-    oscs.forEach(o => o.start());
-    this.activeOscs = oscs;
-    this.activeGain = masterGain;
+    this._playNote(this.targetFreq, 0.5, true);
   }
 
   stopSimultaneous() {
-    this._fadeAndStop();
+    this.stopAll();
   }
 
   triggerPing(frequency) {
     const freq = frequency || this.targetFreq;
-    if (!freq) return;
+    if (!freq || !this.player) return;
 
     // Debounce: don't re-ping the same note within 500ms
     const noteRound = Math.round(12 * Math.log2(freq / 440));
@@ -85,48 +66,37 @@ export class ReferenceToneEngine {
     this.lastPingNote = noteRound;
     this.lastPingTime = now;
 
-    const masterGain = this.ctx.createGain();
-    masterGain.connect(this.ctx.destination);
-    const t = this.ctx.currentTime;
-    masterGain.gain.setValueAtTime(0, t);
-    masterGain.gain.linearRampToValueAtTime(0.22, t + 0.012);
-    masterGain.gain.setValueAtTime(0.22, t + 0.08);
-    masterGain.gain.linearRampToValueAtTime(0, t + 0.18);
-
-    const oscs = this._buildVoice(freq, masterGain);
-    oscs.forEach(o => { o.start(t); o.stop(t + 0.22); });
+    const midi = nearestNoteNumber(freq);
+    this.player.play(midi, this.ctx.currentTime, { duration: 0.4, gain: 0.6 });
   }
 
   startDrone(frequency) {
     const freq = frequency || this.targetFreq;
-    if (!freq) return;
+    if (!freq || !this.player) return;
     this.stopAll();
-    const masterGain = this.ctx.createGain();
-    masterGain.gain.setValueAtTime(0, this.ctx.currentTime);
-    masterGain.gain.linearRampToValueAtTime(0.18, this.ctx.currentTime + 0.08);
-    masterGain.connect(this.ctx.destination);
-    const oscs = this._buildVoice(freq, masterGain);
-    oscs.forEach(o => o.start());
-    this.activeOscs = oscs;
-    this.activeGain = masterGain;
+    this._playNote(freq, 0.5, true);
     this.targetFreq = freq;
   }
 
-  _fadeAndStop() {
-    if (this.activeGain) {
-      const now = this.ctx.currentTime;
-      try {
-        this.activeGain.gain.setValueAtTime(this.activeGain.gain.value, now);
-        this.activeGain.gain.linearRampToValueAtTime(0, now + 0.06);
-      } catch (e) {}
-      const oscs = this.activeOscs;
-      setTimeout(() => { oscs.forEach(o => { try { o.stop(); } catch (e) {} }); }, 100);
-    }
-    this.activeOscs = [];
-    this.activeGain = null;
+  _playNote(frequency, gain, loop) {
+    if (!this.player) return;
+    const midi = nearestNoteNumber(frequency);
+    const node = this.player.play(midi, this.ctx.currentTime, {
+      loop: loop,
+      gain: gain,
+    });
+    this.activeNode = node;
+    this.activeOscs = [1]; // sentinel so .length > 0
   }
 
   stopAll() {
-    this._fadeAndStop();
+    if (this.activeNode) {
+      try { this.activeNode.stop(); } catch (e) { /* already stopped */ }
+      this.activeNode = null;
+    }
+    if (this.player) {
+      this.player.stop();
+    }
+    this.activeOscs = [];
   }
 }

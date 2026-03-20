@@ -233,6 +233,8 @@ async function startListening() {
   if (!state.referenceTone) {
     state.referenceTone = new ReferenceToneEngine(ctx);
     state.referenceTone.setMode(state.mode);
+    // init() loads samples — don't block on it, they'll be ready by the time user plays
+    state.referenceTone.init();
   }
 
   try {
@@ -276,7 +278,7 @@ function mainLoop() {
 
   const result = state.pitchDetector.detect();
 
-  if (result && result.confidence > 0.85) {
+  if (result && result.confidence > 0.66) {
     const { frequency, confidence } = result;
     const nearestMidi = nearestNoteNumber(frequency);
     const noteName = noteNumberToName(nearestMidi);
