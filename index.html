@@ -20,6 +20,11 @@
         <option value="ping">Ping</option>
         <option value="drone">Drone</option>
       </select>
+      <select id="scroll-mode-select" title="Scroll mode">
+        <option value="jump">Scroll: Jump</option>
+        <option value="continuous" selected>Scroll: Continuous</option>
+      </select>
+      <button id="collapse-btn" title="Focus view (F)">&#x26F6;</button>
     </div>
   </header>
 
@@ -71,13 +76,24 @@
   </div>
 
   <div class="controls">
+    <button id="play-btn" disabled>&#9654; Play</button>
+    <label class="bpm-label">BPM <input type="number" id="bpm-input" value="120" min="20" max="400"></label>
     <button id="start-btn">Start</button>
   </div>
 
   <div class="keyboard-hints">
-    <kbd>Space</kbd> Start/Stop &nbsp;
+    <kbd>Space</kbd> Play/Stop &nbsp;
     <kbd>←</kbd> Prev note &nbsp;
-    <kbd>→</kbd> Next note
+    <kbd>→</kbd> Next note &nbsp;
+    <kbd>P</kbd> Play/Stop &nbsp;
+    <kbd>F</kbd> Focus
+  </div>
+
+  <div id="focus-bar">
+    <button id="expand-btn" title="Exit focus view">&#x2715;</button>
+    <button id="focus-play-btn" disabled>&#9654; Play</button>
+    <label class="bpm-label">BPM <input type="number" id="focus-bpm-input" value="120" min="20" max="400"></label>
+    <button id="focus-start-btn">Start</button>
   </div>
 
   <!-- CDN dependencies -->

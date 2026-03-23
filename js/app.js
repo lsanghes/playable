@@ -10,20 +10,33 @@ import {
 import { PitchDetector } from './pitch.js';
 import { ReferenceToneEngine } from './audio.js';
 import { ScoreManager } from './score.js';
+import { ScorePlayer } from './playback.js';
 
 const state = {
   audioContext: null,
   pitchDetector: null,
   referenceTone: null,
+  scorePlayer: null,
   scoreManager: new ScoreManager(),
   currentPartIndex: 0,
   currentMeasure: 1,
   currentNoteIndex: 0,
   isListening: false,
+  isPlaying: false,
   mode: 'simultaneous',
+  scrollMode: 'continuous', // 'jump' | 'continuous'
   scoreLoaded: false,
   activeNotes: [], // notes for the selected part
   inTuneSince: 0,  // timestamp when player was first in-tune on current note
+  // continuous scroll state
+  _scrollTarget: 0,
+  _scrollCurrent: 0,
+  _scrollRafId: null,
+  _scrollTimeline: [],
+  _scrollMinTarget: 0,
+  _playbackScrollEnabled: true,
+  _lastPlaybackMeasure: null,
+  _repeatScrollStartMeasure: null,
 };
 
 // DOM elements
@@ -49,6 +62,53 @@ function initDOM() {
   els.nextMeasure = document.getElementById('next-measure');
   els.midiNoteList = document.getElementById('midi-note-list');
   els.confidenceBar = document.getElementById('confidence-bar');
+  els.playBtn = document.getElementById('play-btn');
+  els.bpmInput = document.getElementById('bpm-input');
+  els.collapseBtn = document.getElementById('collapse-btn');
+  els.expandBtn = document.getElementById('expand-btn');
+  els.focusPlayBtn = document.getElementById('focus-play-btn');
+  els.focusBpmInput = document.getElementById('focus-bpm-input');
+  els.focusStartBtn = document.getElementById('focus-start-btn');
+  els.scrollModeSelect = document.getElementById('scroll-mode-select');
+}
+
+// Sync both play buttons and both BPM inputs to the same state
+function setPlayBtnState(loading, playing) {
+  const text = loading ? 'Loading…' : (playing ? '⏹ Stop' : '▶ Play');
+  const disabled = loading;
+  els.playBtn.textContent = text;
+  els.playBtn.disabled = disabled;
+  els.playBtn.classList.toggle('active', playing);
+  els.focusPlayBtn.textContent = text;
+  els.focusPlayBtn.disabled = disabled;
+  els.focusPlayBtn.classList.toggle('active', playing);
+}
+
+function setStartBtnState(listening) {
+  const text = listening ? 'Stop' : 'Start';
+  els.startBtn.textContent = text;
+  els.startBtn.classList.toggle('active', listening);
+  els.focusStartBtn.textContent = text;
+  els.focusStartBtn.classList.toggle('active', listening);
+}
+
+function enablePlayBtns(enabled) {
+  els.playBtn.disabled = !enabled;
+  els.focusPlayBtn.disabled = !enabled;
+}
+
+function getBpm() {
+  const src = document.body.classList.contains('focused') ? els.focusBpmInput : els.bpmInput;
+  return Math.max(20, Math.min(400, parseInt(src.value) || 120));
+}
+
+function setBpm(val) {
+  els.bpmInput.value = val;
+  els.focusBpmInput.value = val;
+}
+
+function toggleFocus() {
+  document.body.classList.toggle('focused');
 }
 
 function ensureAudioContext() {
@@ -65,15 +125,17 @@ function ensureAudioContext() {
 async function handleFileLoad() {
   const file = els.fileInput.files[0];
   if (!file) return;
+  await loadScoreData(() => state.scoreManager.loadFile(file));
+}
 
+async function loadScoreData(loader) {
   els.scoreContainer.innerHTML = '<p>Loading score...</p>';
   els.midiNoteList.innerHTML = '';
 
   try {
-    await state.scoreManager.loadFile(file);
+    await loader();
     state.scoreLoaded = true;
 
-    // Populate part selector
     const parts = state.scoreManager.getParts();
     els.partSelect.innerHTML = '';
     parts.forEach((name, idx) => {
@@ -85,8 +147,9 @@ async function handleFileLoad() {
     els.partSelect.disabled = false;
 
     selectPart(0);
+    setBpm(state.scoreManager.getBPM());
+    enablePlayBtns(true);
 
-    // For MIDI files, show a note list since there's no rendered score
     if (state.scoreManager.scoreType === 'midi') {
       els.scoreContainer.innerHTML = '<p class="info">MIDI file loaded — note list shown below.</p>';
       renderMidiNoteList();
@@ -95,6 +158,15 @@ async function handleFileLoad() {
     els.scoreContainer.innerHTML = `<p class="error">Error loading score: ${err.message}</p>`;
     console.error(err);
   }
+}
+
+async function loadSampleScore() {
+  try {
+    const res = await fetch('sample.musicxml');
+    if (!res.ok) return;
+    const text = await res.text();
+    await loadScoreData(() => state.scoreManager._loadMusicXML(text));
+  } catch (_) {}
 }
 
 function renderMidiNoteList() {
@@ -106,14 +178,15 @@ function renderMidiNoteList() {
 
   let currentMeasure = 0;
   let html = '';
-  for (const note of notes) {
+  for (let i = 0; i < notes.length; i++) {
+    const note = notes[i];
     if (note.measure !== currentMeasure) {
       if (currentMeasure !== 0) html += '</div>';
       currentMeasure = note.measure;
       html += `<div class="midi-measure" data-measure="${currentMeasure}">`;
       html += `<span class="midi-measure-num">M${currentMeasure}</span> `;
     }
-    html += `<span class="midi-note-item">${note.name}</span> `;
+    html += `<span class="midi-note-item" data-idx="${i}">${note.name}</span> `;
   }
   html += '</div>';
   els.midiNoteList.innerHTML = html;
@@ -130,12 +203,49 @@ function renderMidiNoteList() {
 function selectPart(partIndex) {
   state.currentPartIndex = partIndex;
   state.activeNotes = state.scoreManager.getNotesForPart(partIndex);
+  state._scrollTimeline = buildScrollTimeline(state.activeNotes);
+  state._scrollMinTarget = 0;
   state.currentNoteIndex = 0;
   state.currentMeasure = 1;
   updateTargetDisplay();
 }
 
+function buildScrollTimeline(notes) {
+  if (!notes.length || state.scoreManager.scoreType !== 'musicxml') return [];
+
+  const timeline = [];
+  let current = null;
+
+  for (const note of notes) {
+    const systemLayout = state.scoreManager.getSystemLayoutForMeasure(note.measure);
+    if (!systemLayout) continue;
+
+    if (!current || current.startMeasure !== systemLayout.startMeasure) {
+      current = {
+        startMeasure: systemLayout.startMeasure,
+        endMeasure: systemLayout.endMeasure,
+        topPx: systemLayout.topPx,
+        deltaToNextPx: systemLayout.deltaToNextPx,
+        startBeat: note.startBeat,
+        endBeat: note.startBeat + note.duration,
+      };
+      timeline.push(current);
+    } else {
+      current.endBeat = Math.max(current.endBeat, note.startBeat + note.duration);
+    }
+  }
+
+  for (let i = 0; i < timeline.length - 1; i++) {
+    const currentSystem = timeline[i];
+    const nextSystem = timeline[i + 1];
+    currentSystem.endBeat = Math.max(currentSystem.endBeat, nextSystem.startBeat);
+  }
+
+  return timeline;
+}
+
 function jumpToMeasure(measure) {
+  state._scrollMinTarget = 0;
   state.currentMeasure = measure;
   // Find first note in this measure
   const idx = state.activeNotes.findIndex((n) => n.measure === measure);
@@ -157,6 +267,7 @@ function jumpToMeasure(measure) {
 function advanceNote(delta) {
   const newIdx = state.currentNoteIndex + delta;
   if (newIdx >= 0 && newIdx < state.activeNotes.length) {
+    state._scrollMinTarget = 0;
     state.currentNoteIndex = newIdx;
     state.currentMeasure = state.activeNotes[newIdx].measure;
     state.inTuneSince = 0;
@@ -179,10 +290,131 @@ function updateTargetDisplay() {
   if (note) {
     els.targetNote.textContent = note.name;
     els.measureInfo.textContent = `Measure ${note.measure} — Note ${state.currentNoteIndex + 1}/${state.activeNotes.length}`;
+    // Sync OSMD cursor and scroll
+    const cursorEl = state.scoreManager.syncCursor(note.scoreStartBeat ?? note.startBeat);
+    scrollScoreToCursor(cursorEl, note);
   } else {
     els.targetNote.textContent = '-';
     els.measureInfo.textContent = state.scoreLoaded ? 'No notes' : 'Load a score to begin';
   }
+}
+
+function scrollScoreToCursor(cursorEl, note) {
+  try {
+    if (state.isPlaying && state.scrollMode === 'continuous' && !state._playbackScrollEnabled) {
+      return;
+    }
+
+    const container = els.scoreContainer;
+    const containerRect = container.getBoundingClientRect();
+    let cursorRect = null;
+    let relTop = null;
+
+    if (cursorEl) {
+      cursorRect = cursorEl.getBoundingClientRect();
+      if (cursorRect.height || cursorRect.width) {
+        relTop = cursorRect.top - containerRect.top + container.scrollTop;
+      }
+    }
+
+    if (relTop === null && note) {
+      const measureTop = state.scoreManager.getMeasureTopPx(note.measure);
+      if (measureTop !== null && !Number.isNaN(measureTop)) {
+        relTop = measureTop;
+      }
+    }
+
+    if (relTop === null) return;
+
+    const baseTarget = Math.max(0, relTop - containerRect.height / 3);
+
+    if (state.scrollMode === 'continuous') {
+      setContinuousScrollTarget(getContinuousScrollTarget(note, containerRect, baseTarget, cursorRect, note ? note.startBeat : null));
+      startContinuousScroll();
+    } else {
+      container.scrollTo({ top: baseTarget, behavior: 'smooth' });
+    }
+  } catch (_) {}
+}
+
+function setContinuousScrollTarget(target, allowBackward = false) {
+  const clampedTarget = Math.max(0, target);
+  if (allowBackward) {
+    state._scrollMinTarget = clampedTarget;
+    state._scrollTarget = clampedTarget;
+    return;
+  }
+
+  const floor = Math.max(state._scrollMinTarget, els.scoreContainer.scrollTop);
+  const nextTarget = Math.max(clampedTarget, floor);
+  state._scrollMinTarget = nextTarget;
+  state._scrollTarget = nextTarget;
+}
+
+function getScrollTimelineEntry(note, currentBeat = null) {
+  if (!note) return null;
+
+  const beat = currentBeat ?? note.startBeat;
+  const matchingEntry = state._scrollTimeline.find((entry) =>
+    beat >= entry.startBeat && beat < entry.endBeat &&
+    note.measure >= entry.startMeasure && note.measure <= entry.endMeasure
+  );
+  if (matchingEntry) return matchingEntry;
+
+  return state._scrollTimeline.find((entry) =>
+    note.measure >= entry.startMeasure && note.measure <= entry.endMeasure
+  ) || null;
+}
+
+function getContinuousScrollTarget(note, containerRect, baseTarget, cursorRect, currentBeat = null) {
+  const systemLayout = note ? state.scoreManager.getSystemLayoutForMeasure(note.measure) : null;
+  if (!systemLayout) return baseTarget;
+
+  const container = els.scoreContainer;
+  const maxScrollTop = Math.max(0, container.scrollHeight - container.clientHeight);
+
+  const systemEntry = getScrollTimelineEntry(note, currentBeat);
+
+  const systemHeight = Math.max(60, systemLayout.heightPx || 0);
+  let anchorY = systemLayout.topPx + systemHeight / 2;
+
+  if (systemEntry && systemEntry.deltaToNextPx > 0) {
+    const beat = currentBeat ?? note.startBeat;
+    const duration = Math.max(0.001, systemEntry.endBeat - systemEntry.startBeat);
+    const progress = Math.max(0, Math.min(1, (beat - systemEntry.startBeat) / duration));
+    const easedProgress = progress * progress * (3 - 2 * progress);
+    anchorY += easedProgress * systemEntry.deltaToNextPx;
+  } else if (cursorRect) {
+    const horizontalProgress = Math.max(0, Math.min(1,
+      (cursorRect.left + cursorRect.width / 2 - containerRect.left) / containerRect.width
+    ));
+    const lineHeight = Math.max(40, cursorRect.height);
+    anchorY += horizontalProgress * lineHeight;
+  }
+
+  const centeredTarget = anchorY - containerRect.height / 2;
+  return Math.max(0, Math.min(maxScrollTop, centeredTarget));
+}
+
+function startContinuousScroll() {
+  if (state._scrollRafId) return; // already running
+  state._scrollCurrent = els.scoreContainer.scrollTop;
+
+  function tick() {
+    const diff = state._scrollTarget - state._scrollCurrent;
+    if (Math.abs(diff) < 0.5) {
+      els.scoreContainer.scrollTop = state._scrollTarget;
+      state._scrollCurrent = state._scrollTarget;
+      state._scrollRafId = null;
+      return;
+    }
+    // Ease toward target: move 8% of the remaining distance each frame
+    state._scrollCurrent += diff * 0.08;
+    els.scoreContainer.scrollTop = state._scrollCurrent;
+    state._scrollRafId = requestAnimationFrame(tick);
+  }
+
+  state._scrollRafId = requestAnimationFrame(tick);
 }
 
 function updateMidiHighlight() {
@@ -190,6 +422,13 @@ function updateMidiHighlight() {
   els.midiNoteList.querySelectorAll('.midi-measure').forEach((el) => {
     el.classList.toggle('active-measure', parseInt(el.dataset.measure) === state.currentMeasure);
   });
+  // Highlight the specific note
+  const activeNoteEl = els.midiNoteList.querySelector(`.midi-note-item[data-idx="${state.currentNoteIndex}"]`);
+  els.midiNoteList.querySelectorAll('.midi-note-item').forEach((el) => el.classList.remove('active-note'));
+  if (activeNoteEl) {
+    activeNoteEl.classList.add('active-note');
+    activeNoteEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
 }
 
 // Score click handling for OSMD
@@ -215,6 +454,127 @@ function handleScoreClick(event) {
   }
 }
 
+// Score playback
+async function togglePlayback() {
+  if (state.isPlaying) {
+    stopPlayback();
+  } else {
+    await startPlayback();
+  }
+}
+
+async function startPlayback() {
+  if (!state.scoreLoaded || !state.activeNotes.length) return;
+
+  // Mutually exclusive with mic listening
+  if (state.isListening) stopListening();
+
+  const ctx = ensureAudioContext();
+  // Must await resume — context can be suspended on Safari/iOS or after inactivity
+  await ctx.resume();
+
+  setPlayBtnState(true, false);
+
+  try {
+    if (!state.referenceTone) {
+      state.referenceTone = new ReferenceToneEngine(ctx);
+    }
+    await state.referenceTone.init(); // ensure soundfont is loaded
+
+    if (!state.scorePlayer) {
+      state.scorePlayer = new ScorePlayer(ctx);
+    }
+    state.scorePlayer.player = state.referenceTone.player;
+
+    if (!state.scorePlayer.player) {
+      throw new Error('Soundfont player failed to load');
+    }
+
+    const bpm = getBpm();
+    const backwardRepeatJumpIndex = state.activeNotes.findIndex((note, index, notes) =>
+      index > 0 && note.measure < notes[index - 1].measure
+    );
+    const hasBackwardRepeatJump = backwardRepeatJumpIndex >= 0;
+    const repeatScrollStartMeasure = hasBackwardRepeatJump
+      ? state.activeNotes[backwardRepeatJumpIndex].measure
+      : null;
+    state.isPlaying = true;
+    state._scrollMinTarget = els.scoreContainer.scrollTop;
+    state._lastPlaybackMeasure = state.activeNotes[state.currentNoteIndex]?.measure ?? null;
+    state._repeatScrollStartMeasure = repeatScrollStartMeasure;
+    state._playbackScrollEnabled = state.currentNoteIndex > 0 || !hasBackwardRepeatJump;
+    setPlayBtnState(false, true);
+
+    state.scorePlayer.onNoteIndex = (idx) => {
+      if (idx !== state.currentNoteIndex) {
+        const nextMeasure = state.activeNotes[idx]?.measure ?? null;
+        if (
+          state.scrollMode === 'continuous' &&
+          state._playbackScrollEnabled &&
+          state._repeatScrollStartMeasure !== null &&
+          state._lastPlaybackMeasure !== null &&
+          state._lastPlaybackMeasure < state._repeatScrollStartMeasure &&
+          nextMeasure !== null &&
+          nextMeasure >= state._repeatScrollStartMeasure
+        ) {
+          state._playbackScrollEnabled = false;
+          state._scrollMinTarget = els.scoreContainer.scrollTop;
+          state._scrollTarget = els.scoreContainer.scrollTop;
+        }
+
+        if (
+          state.scrollMode === 'continuous' &&
+          nextMeasure !== null &&
+          state._lastPlaybackMeasure !== null &&
+          nextMeasure < state._lastPlaybackMeasure
+        ) {
+          state._playbackScrollEnabled = true;
+          state._scrollMinTarget = els.scoreContainer.scrollTop;
+        }
+
+        state.currentNoteIndex = idx;
+        state.currentMeasure = nextMeasure;
+        state._lastPlaybackMeasure = nextMeasure;
+        updateTargetDisplay();
+        updateMidiHighlight();
+      }
+    };
+    state.scorePlayer.onProgress = (currentBeat) => {
+      if (state.scrollMode !== 'continuous' || state.scoreManager.scoreType !== 'musicxml' || !state._playbackScrollEnabled) return;
+      const note = state.activeNotes[state.currentNoteIndex];
+      if (!note) return;
+      const container = els.scoreContainer;
+      const containerRect = container.getBoundingClientRect();
+      const measureTop = state.scoreManager.getMeasureTopPx(note.measure);
+      if (measureTop === null || Number.isNaN(measureTop)) return;
+      const baseTarget = Math.max(0, measureTop - containerRect.height / 3);
+      setContinuousScrollTarget(getContinuousScrollTarget(note, containerRect, baseTarget, null, currentBeat));
+      startContinuousScroll();
+    };
+    state.scorePlayer.onEnded = () => {
+      state.isPlaying = false;
+      setPlayBtnState(false, false);
+    };
+
+    state.scorePlayer.play(state.activeNotes, bpm, state.currentNoteIndex);
+  } catch (err) {
+    console.error('Playback failed:', err);
+    alert('Playback failed: ' + err.message);
+    setPlayBtnState(false, false);
+    state.isPlaying = false;
+  }
+}
+
+function stopPlayback() {
+  if (state.scorePlayer) state.scorePlayer.stop();
+  if (state.scorePlayer) state.scorePlayer.onProgress = null;
+  state.isPlaying = false;
+  state._playbackScrollEnabled = true;
+  state._lastPlaybackMeasure = null;
+  state._repeatScrollStartMeasure = null;
+  setPlayBtnState(false, false);
+}
+
 // Mic toggle
 async function toggleListening() {
   if (state.isListening) {
@@ -225,6 +585,9 @@ async function toggleListening() {
 }
 
 async function startListening() {
+  // Mutually exclusive with playback
+  if (state.isPlaying) stopPlayback();
+
   const ctx = ensureAudioContext();
 
   if (!state.pitchDetector) {
@@ -240,8 +603,7 @@ async function startListening() {
   try {
     await state.pitchDetector.start();
     state.isListening = true;
-    els.startBtn.textContent = 'Stop';
-    els.startBtn.classList.add('active');
+    setStartBtnState(true);
 
     // Start reference tone if in the right mode
     const note = state.activeNotes[state.currentNoteIndex];
@@ -262,8 +624,7 @@ function stopListening() {
   state.isListening = false;
   if (state.pitchDetector) state.pitchDetector.stop();
   if (state.referenceTone) state.referenceTone.stopAll();
-  els.startBtn.textContent = 'Start';
-  els.startBtn.classList.remove('active');
+  setStartBtnState(false);
   els.detectedNote.textContent = '-';
   els.detectedFreq.textContent = '';
   els.centsValue.textContent = '';
@@ -372,6 +733,16 @@ function init() {
     if (state.scoreManager.scoreType === 'midi') renderMidiNoteList();
   });
 
+  els.scrollModeSelect.addEventListener('change', (e) => {
+    state.scrollMode = e.target.value;
+    state._scrollMinTarget = els.scoreContainer.scrollTop;
+    // Cancel any in-progress continuous scroll animation
+    if (state._scrollRafId) {
+      cancelAnimationFrame(state._scrollRafId);
+      state._scrollRafId = null;
+    }
+  });
+
   els.modeSelect.addEventListener('change', (e) => {
     state.mode = e.target.value;
     if (state.referenceTone) {
@@ -387,15 +758,26 @@ function init() {
     }
   });
 
+  els.playBtn.addEventListener('click', togglePlayback);
   els.startBtn.addEventListener('click', toggleListening);
+  els.focusPlayBtn.addEventListener('click', togglePlayback);
+  els.focusStartBtn.addEventListener('click', toggleListening);
+  els.collapseBtn.addEventListener('click', toggleFocus);
+  els.expandBtn.addEventListener('click', toggleFocus);
 
-  els.prevNote.addEventListener('click', () => advanceNote(-1));
-  els.nextNote.addEventListener('click', () => advanceNote(1));
+  // Keep BPM inputs in sync with each other
+  els.bpmInput.addEventListener('input', () => { els.focusBpmInput.value = els.bpmInput.value; });
+  els.focusBpmInput.addEventListener('input', () => { els.bpmInput.value = els.focusBpmInput.value; });
+
+  els.prevNote.addEventListener('click', () => { stopPlayback(); advanceNote(-1); });
+  els.nextNote.addEventListener('click', () => { stopPlayback(); advanceNote(1); });
   els.prevMeasure.addEventListener('click', () => {
+    stopPlayback();
     const m = Math.max(1, state.currentMeasure - 1);
     jumpToMeasure(m);
   });
   els.nextMeasure.addEventListener('click', () => {
+    stopPlayback();
     const m = Math.min(state.scoreManager.getMeasureCount(), state.currentMeasure + 1);
     jumpToMeasure(m);
   });
@@ -404,13 +786,34 @@ function init() {
 
   updateTargetDisplay();
 
+  // Start in focus (full-screen) mode
+  document.body.classList.add('focused');
+
+  // Auto-load sample score
+  loadSampleScore();
+
   // Keyboard shortcuts
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'ArrowRight') advanceNote(1);
-    else if (e.key === 'ArrowLeft') advanceNote(-1);
-    else if (e.key === ' ') {
+    const target = e.target;
+    const isTypingTarget = target instanceof HTMLElement && (
+      target.tagName === 'INPUT' ||
+      target.tagName === 'TEXTAREA' ||
+      target.tagName === 'SELECT' ||
+      target.isContentEditable
+    );
+    if (isTypingTarget) return;
+
+    if (e.key === 'ArrowRight') { stopPlayback(); advanceNote(1); }
+    else if (e.key === 'ArrowLeft') { stopPlayback(); advanceNote(-1); }
+    else if ((e.key === ' ' || e.code === 'Space') && !e.repeat) {
       e.preventDefault();
-      toggleListening();
+      togglePlayback();
+    } else if (e.key === 'p' || e.key === 'P') {
+      e.preventDefault();
+      togglePlayback();
+    } else if (e.key === 'f' || e.key === 'F') {
+      e.preventDefault();
+      toggleFocus();
     }
   });
 }
